@@ -1,0 +1,186 @@
+"""
+LBC AI Search Visibility Audit — analysis script
+=================================================
+Reads the "Audit Log" tab of the audit workbook, computes mention-rate
+stats by tool/category, competitor frequency, and citation domains, and
+(optionally) writes the answers into the "Synthesis Notes" tab.
+
+Usage:
+    python lbc_audit_analysis.py path/to/audit_workbook.xlsx [--write-notes]
+
+Requires: pandas, openpyxl  (pip install pandas openpyxl)
+"""
+
+import argparse
+import re
+from collections import Counter
+
+import pandas as pd
+import openpyxl
+from openpyxl.styles import Font, Alignment
+
+
+# ---------------------------------------------------------------------
+# 1. Load the Audit Log tab
+# ---------------------------------------------------------------------
+def load_audit_log(path: str) -> pd.DataFrame:
+    """Audit Log tab has a title row + blank row + header row before the
+    data starts, so we skip straight to row index 3 and name columns
+    manually rather than relying on pandas' header autodetection."""
+    xl = pd.ExcelFile(path)
+    raw = xl.parse("Audit Log", header=None)
+
+    df = raw.iloc[3:].copy()
+    df.columns = [
+        "Q#", "Category", "Question", "AITool", "LBC", "Position",
+        "Competitors", "Sources", "Accuracy", "Response", "Notes",
+    ]
+    df = df.dropna(subset=["Question"])  # drop stray blank rows
+    return df
+
+
+# ---------------------------------------------------------------------
+# 2. Core stats
+# ---------------------------------------------------------------------
+def mention_rate_by(df: pd.DataFrame, group_col: str) -> pd.Series:
+    """Only counts rows where the LBC dropdown was actually filled
+    in (Yes/No) — rows with a pasted response but no dropdown value
+    are excluded so partial logging doesn't skew the rate."""
+    logged = df[df["LBC"].isin(["Yes", "No"])]
+    return logged.groupby(group_col)["LBC"].apply(
+        lambda s: round((s == "Yes").sum() / len(s), 3)
+    )
+
+
+def logged_counts_by(df: pd.DataFrame, group_col: str) -> pd.Series:
+    logged = df[df["LBC"].isin(["Yes", "No"])]
+    return logged.groupby(group_col).size()
+
+
+def competitor_frequency(df: pd.DataFrame, top_n: int = 20) -> Counter:
+    counts = Counter()
+    for val in df["Competitors"].dropna():
+        v = str(val).strip()
+        if v.lower() in ("none mentioned", "not mentioned", "nan", "none"):
+            continue
+        for part in re.split(r",", v):
+            part = part.strip()
+            if part:
+                counts[part] += 1
+    return Counter(dict(counts.most_common(top_n)))
+
+
+def citation_domains(df: pd.DataFrame, top_n: int = 20) -> Counter:
+    domains = Counter()
+    for val in df["Sources"].dropna():
+        for url in re.findall(r"https?://([^/\s]+)", str(val)):
+            domains[url.replace("www.", "")] += 1
+    return Counter(dict(domains.most_common(top_n)))
+
+
+def own_site_citation_count(df: pd.DataFrame, domain_fragment: str = "laidback") -> int:
+    hits = df["Sources"].astype(str).str.contains(domain_fragment, case=False, na=False)
+    return int(hits.sum())
+
+
+def position_breakdown(df: pd.DataFrame) -> pd.Series:
+    logged = df[df["LBC"] == "Yes"]
+    return logged["Position"].value_counts()
+
+
+# ---------------------------------------------------------------------
+# 3. Report printer
+# ---------------------------------------------------------------------
+def print_report(df: pd.DataFrame) -> None:
+    logged = df[df["LBC"].isin(["Yes", "No"])]
+
+    print(f"Total question x tool rows in sheet: {len(df)}")
+    print(f"Rows with LBC dropdown actually filled: {len(logged)}\n")
+
+    print("=== Mention rate by AI tool ===")
+    rate = mention_rate_by(df, "AITool")
+    n = logged_counts_by(df, "AITool")
+    for tool in rate.index:
+        print(f"  {tool:12s} {rate[tool]:.1%}  (n={n[tool]})")
+
+    print("\n=== Mention rate by category ===")
+    rate = mention_rate_by(df, "Category")
+    n = logged_counts_by(df, "Category")
+    for cat in rate.index:
+        print(f"  {cat:32s} {rate[cat]:.1%}  (n={n[cat]})")
+
+    overall = (logged["LBC"] == "Yes").sum() / len(logged)
+    print(f"\nOverall mention rate: {overall:.1%}  (n={len(logged)})")
+
+    print("\n=== Position when LBC is mentioned ===")
+    print(position_breakdown(df).to_string())
+
+    print("\n=== Top competitors mentioned ===")
+    for name, count in competitor_frequency(df).items():
+        print(f"  {name:45s} {count}")
+
+    print("\n=== Citation domains ===")
+    for domain, count in citation_domains(df).items():
+        print(f"  {domain:35s} {count}")
+
+    print(f"\nLBC's own site cited as a source: {own_site_citation_count(df)} times")
+
+
+# ---------------------------------------------------------------------
+# 4. Write answers into the Synthesis Notes tab
+# ---------------------------------------------------------------------
+def write_synthesis_notes(path: str, out_path: str, answers: dict) -> None:
+    """`answers` maps cell coordinates (e.g. 'B6') to answer text.
+    Edit ANSWERS below after re-running the stats above, then call
+    this to drop the text into the workbook for you."""
+    wb = openpyxl.load_workbook(path)
+    ws = wb["Synthesis Notes"]
+
+    for coord, text in answers.items():
+        cell = ws[coord]
+        cell.value = text
+        cell.font = Font(name="Arial", size=10)
+        cell.alignment = Alignment(wrap_text=True, vertical="top")
+        ws.row_dimensions[cell.row].height = 60
+
+    wb.save(out_path)
+    print(f"Saved: {out_path}")
+
+
+# Cell layout used in this workbook's Synthesis Notes tab (question -> answer cell):
+#   B5  -> B6   (overall win rate)
+#   B8  -> B9   (strongest category)
+#   B11 -> B12  (weakest category)
+#   B14 -> B15  (biggest competitor threat)
+#   B17 -> B18  (citation pattern)
+#   B20 -> B21  (accuracy issues)
+#   B23 -> B24  (easiest win)
+#   B26 -> B27  (one-sentence summary)
+ANSWERS = {
+    "B6": "Fill in after reviewing the printed report above.",
+    "B9": "Fill in after reviewing the printed report above.",
+    "B12": "Fill in after reviewing the printed report above.",
+    "B15": "Fill in after reviewing the printed report above.",
+    "B18": "Fill in after reviewing the printed report above.",
+    "B21": "Fill in after reviewing the printed report above.",
+    "B24": "Fill in after reviewing the printed report above.",
+    "B27": "Fill in after reviewing the printed report above.",
+}
+
+
+# ---------------------------------------------------------------------
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("xlsx_path", help="Path to the audit workbook")
+    parser.add_argument("--write-notes", action="store_true",
+                         help="Also write ANSWERS into the Synthesis Notes tab")
+    parser.add_argument("--out", default=None,
+                         help="Output path for the updated workbook (defaults to *_updated.xlsx)")
+    args = parser.parse_args()
+
+    df = load_audit_log(args.xlsx_path)
+    print_report(df)
+
+    if args.write_notes:
+        out_path = args.out or args.xlsx_path.replace(".xlsx", "_updated.xlsx")
+        write_synthesis_notes(args.xlsx_path, out_path, ANSWERS)
